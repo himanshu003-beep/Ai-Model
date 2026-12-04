@@ -1,0 +1,23 @@
+# Secret camera credentials
+.env
+.env.*
+!.env.example
+
+# Virtual environments
+.venv/
+venv/
+stream_venv/
+.venv*/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Logs & runtime
+*.log
+*.pid
+
+# Editor & OS files
+.vscode/
+.idea/
+.DS_Store

@@ -1,0 +1,8 @@
+facenet-pytorch==2.5.3
+numpy==1.26.4
+opencv-python==4.10.0.84
+pillow==12.3.0
+python-dotenv==1.2.4
+requests==2.34.2
+torch==2.5.1
+torchvision==0.20.1

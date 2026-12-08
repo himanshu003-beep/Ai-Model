@@ -10,6 +10,7 @@ Supports automatic network-based camera switching (--mode or CAMERA_MODE in .env
 Camera sources and credentials must be configured in .env, never hard-coded.
 """
 import argparse
+import json
 import os
 import signal
 import socket
@@ -17,8 +18,10 @@ import subprocess
 import threading
 import time
 import warnings
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Deque, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit, urlunsplit
 
 # Reduce OpenCV FFMPEG RTSP hang from 30s to 5s and use reliable TCP framing
@@ -54,6 +57,15 @@ MOTION_DEBOUNCE_SECONDS = float(os.getenv("MOTION_DEBOUNCE_SECONDS", "1.2"))
 FACE_LOST_RESET_SECONDS = float(os.getenv("FACE_LOST_RESET_SECONDS", "1.5"))
 UNCLEAR_FALLBACK_SECONDS = max(0.5, float(os.getenv("UNCLEAR_FALLBACK_SECONDS", "1.5")))
 REQUEST_TIMEOUT_SECONDS = float(os.getenv("BACKEND_REQUEST_TIMEOUT_SECONDS", "3.5"))
+LIVENESS_SEQUENCE_FRAMES = max(2, min(10, int(os.getenv("LIVENESS_SEQUENCE_FRAMES", "5"))))
+LIVENESS_SAMPLE_INTERVAL_SECONDS = max(
+    0.04, float(os.getenv("LIVENESS_SAMPLE_INTERVAL_SECONDS", "0.08"))
+)
+LIVENESS_CROP_SCALE = max(1.5, float(os.getenv("LIVENESS_CROP_SCALE", "2.7")))
+MAX_PENDING_BACKEND_REQUESTS = max(
+    1, int(os.getenv("MAX_PENDING_BACKEND_REQUESTS", "4"))
+)
+TRACK_IOU_THRESHOLD = max(0.05, float(os.getenv("TRACK_IOU_THRESHOLD", "0.25")))
 
 DEFAULT_CAMERA_MODE = os.getenv("CAMERA_MODE", "auto").strip().lower() or "auto"
 CAM_SYSTEM_LOGIN_SRC = os.getenv("CAM_SYSTEM_LOGIN_SRC", os.getenv("CAM_LOGIN_SRC", "0")).strip()
@@ -375,7 +387,156 @@ class FaceTrackerState:
                 self.last_box_size = (x2 - x1, y2 - y1)
 
 
+class TrackedFaceBuffer:
+    """Isolated per-face temporal frame collector (never mixes tracks or reuses LIVE)."""
+
+    def __init__(self, track_id: str, box: List[float], now_ts: float):
+        self.track_id = track_id
+        self.box = [float(v) for v in box]
+        self.tracker = FaceTrackerState()
+        self.frames: Deque[Tuple[bytes, bytes, float, float]] = deque(
+            maxlen=LIVENESS_SEQUENCE_FRAMES
+        )
+        self.sequence_started_at: Optional[float] = None
+        self.last_sample_at: float = 0.0
+        self.last_seen_at: float = now_ts
+        self.last_liveness_status: str = "PROCESSING"
+        self.last_uncertain_dispatched_at: float = 0.0
+
+    def reset_sequence(self):
+        self.frames.clear()
+        self.sequence_started_at = None
+        self.last_sample_at = 0.0
+
+    def append_sample(
+        self, context_jpg: bytes, face_jpg: bytes, sharpness: float, now_ts: float
+    ) -> bool:
+        if now_ts - self.last_sample_at < LIVENESS_SAMPLE_INTERVAL_SECONDS:
+            return False
+        if not self.frames:
+            self.sequence_started_at = now_ts
+        self.frames.append((context_jpg, face_jpg, sharpness, now_ts))
+        self.last_sample_at = now_ts
+        return True
+
+
+def _compute_box_iou(box_a: List[float], box_b: List[float]) -> float:
+    ax1, ay1, ax2, ay2 = box_a
+    bx1, by1, bx2, by2 = box_b
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    inter_w, inter_h = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+    inter = inter_w * inter_h
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
+    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+    union = area_a + area_b - inter
+    return inter / union if union > 0.0 else 0.0
+
+
+class MultiFaceTracker:
+    """Per-gate tracker assigning isolated track IDs and bounded frame buffers."""
+
+    def __init__(self, gate_key: str):
+        self.gate_key = gate_key
+        self._lock = threading.Lock()
+        self._seq = 0
+        self.tracks: Dict[str, TrackedFaceBuffer] = {}
+
+    def reset(self):
+        with self._lock:
+            for tr in self.tracks.values():
+                tr.reset_sequence()
+            self.tracks.clear()
+
+    def prune_stale(self, now_ts: float):
+        with self._lock:
+            expired = [
+                tid
+                for tid, tr in self.tracks.items()
+                if now_ts - tr.last_seen_at >= FACE_LOST_RESET_SECONDS
+            ]
+            for tid in expired:
+                self.tracks[tid].reset_sequence()
+                del self.tracks[tid]
+
+    def match_detections(
+        self, boxes: List[List[float]], now_ts: float
+    ) -> List[TrackedFaceBuffer]:
+        with self._lock:
+            used_ids = set()
+            matched: List[TrackedFaceBuffer] = []
+
+            for raw_box in boxes:
+                box = [float(v) for v in raw_box]
+                bx = (box[0] + box[2]) / 2.0
+                by = (box[1] + box[3]) / 2.0
+                best_id = None
+                best_score = -1.0
+
+                for tid, tr in self.tracks.items():
+                    if tid in used_ids:
+                        continue
+                    iou = _compute_box_iou(box, tr.box)
+                    tcx = (tr.box[0] + tr.box[2]) / 2.0
+                    tcy = (tr.box[1] + tr.box[3]) / 2.0
+                    dist = float(np.hypot(bx - tcx, by - tcy))
+                    box_diag = max(
+                        40.0,
+                        float(np.hypot(tr.box[2] - tr.box[0], tr.box[3] - tr.box[1])),
+                    )
+                    if iou >= TRACK_IOU_THRESHOLD or dist <= box_diag * 0.75:
+                        score = iou + max(0.0, 1.0 - dist / (box_diag * 1.5))
+                        if score > best_score:
+                            best_score = score
+                            best_id = tid
+
+                if best_id is not None:
+                    tr = self.tracks[best_id]
+                    tr.box = box
+                    tr.last_seen_at = now_ts
+                    used_ids.add(best_id)
+                    matched.append(tr)
+                else:
+                    self._seq += 1
+                    new_id = f"{self.gate_key.lower()}_face_{self._seq:03d}"
+                    tr = TrackedFaceBuffer(new_id, box, now_ts)
+                    self.tracks[new_id] = tr
+                    used_ids.add(new_id)
+                    matched.append(tr)
+
+            stale = [
+                tid
+                for tid, tr in self.tracks.items()
+                if tid not in used_ids and now_ts - tr.last_seen_at >= FACE_LOST_RESET_SECONDS
+            ]
+            for tid in stale:
+                self.tracks[tid].reset_sequence()
+                del self.tracks[tid]
+
+            return matched
+
+    def snapshot_states(self) -> List[Dict[str, object]]:
+        with self._lock:
+            return [
+                {
+                    "track_id": tr.track_id,
+                    "liveness_status": tr.last_liveness_status,
+                    "frames_collected": len(tr.frames),
+                    "min_frames": LIVENESS_SEQUENCE_FRAMES,
+                }
+                for tr in list(self.tracks.values())[:6]
+            ]
+
+
 gate_trackers = {"LOGIN": FaceTrackerState(), "LOGOUT": FaceTrackerState()}
+gate_multi_trackers = {
+    "LOGIN": MultiFaceTracker("LOGIN"),
+    "LOGOUT": MultiFaceTracker("LOGOUT"),
+}
+_SUBMISSION_EXECUTOR = ThreadPoolExecutor(max_workers=2)
+_SUBMISSION_SEM = threading.BoundedSemaphore(MAX_PENDING_BACKEND_REQUESTS)
 
 
 class ThreadedCamera:
@@ -514,39 +675,148 @@ def extract_canonical_face_crop(clean_frame, box, target_size=(240, 240)):
     return crop, sharpness
 
 
+def extract_context_face_crop(
+    clean_frame, box, scale: float = LIVENESS_CROP_SCALE, target_size=(216, 216)
+) -> Optional[np.ndarray]:
+    """Extract center-expanded 2.7x BGR context patch matching MiniFASNetV2 ONNX scale."""
+    if clean_frame is None or clean_frame.size == 0:
+        return None
+    src_h, src_w = clean_frame.shape[:2]
+    x1, y1, x2, y2 = [float(v) for v in box]
+    box_w, box_h = x2 - x1, y2 - y1
+    if box_w < 30.0 or box_h < 30.0:
+        return None
+
+    clamped_scale = min((src_h - 1) / box_h, (src_w - 1) / box_w, float(scale))
+    new_w, new_h = box_w * clamped_scale, box_h * clamped_scale
+    cx, cy = x1 + box_w / 2.0, y1 + box_h / 2.0
+
+    nx1 = max(0, int(cx - new_w / 2.0))
+    ny1 = max(0, int(cy - new_h / 2.0))
+    nx2 = min(src_w - 1, int(cx + new_w / 2.0))
+    ny2 = min(src_h - 1, int(cy + new_h / 2.0))
+    crop = clean_frame[ny1 : ny2 + 1, nx1 : nx2 + 1]
+    if crop is None or crop.size == 0:
+        return None
+    return cv2.resize(crop, target_size, interpolation=cv2.INTER_LINEAR)
+
+
 def send_frame_to_backend(
     cropped_face, camera_id: str, camera_type: str, sharpness: float, is_clear: bool = True
 ):
-    """Send one validated crop; log HTTP and application-level status separately."""
+    """Compatibility single-crop helper preserved cleanly."""
     ok, encoded_img = cv2.imencode(".jpg", cropped_face, [int(cv2.IMWRITE_JPEG_QUALITY), 96])
     if not ok:
-        print(f"[{camera_id}] JPEG encoding failed")
         return False
+    return send_sequence_to_backend(
+        sequence_samples=[(encoded_img.tobytes(), encoded_img.tobytes(), sharpness, time.time())],
+        camera_id=camera_id,
+        camera_type=camera_type,
+        track_id="face_001",
+        is_clear=is_clear,
+        context_cropped=False,
+    )
 
-    files = {"file": ("face.jpg", encoded_img.tobytes(), "image/jpeg")}
+
+def send_sequence_to_backend(
+    sequence_samples: List[Tuple[bytes, bytes, float, float]],
+    camera_id: str,
+    camera_type: str,
+    track_id: str,
+    is_clear: bool = True,
+    context_cropped: bool = True,
+    track_ref: Optional[TrackedFaceBuffer] = None,
+):
+    """Send tracked multi-frame context sequence + sharpest primary crop under bounded concurrency."""
+    if not sequence_samples:
+        return False
+    best_sample = max(sequence_samples, key=lambda item: item[2])
+    primary_face_jpg = best_sample[1]
+    best_sharpness = best_sample[2]
+    seq_started = sequence_samples[0][3]
+
+    multipart_files = [("file", ("face.jpg", primary_face_jpg, "image/jpeg"))]
+    for idx, (ctx_jpg, _face_jpg, _sharp, _ts) in enumerate(sequence_samples):
+        multipart_files.append(("frames", (f"seq_{idx}.jpg", ctx_jpg, "image/jpeg")))
+
     data = {
         "camera_id": camera_id.upper(),
         "camera_type": camera_type.upper(),
+        "track_id": track_id,
         "is_clear": "true" if is_clear else "false",
+        "context_cropped": "true" if context_cropped else "false",
+        "sequence_started_at": f"{seq_started:.3f}",
     }
     started = time.time()
     try:
-        response = requests.post(BACKEND_URL, files=files, data=data, timeout=REQUEST_TIMEOUT_SECONDS)
+        response = requests.post(
+            BACKEND_URL,
+            files=multipart_files,
+            data=data,
+            timeout=max(REQUEST_TIMEOUT_SECONDS, 5.0),
+        )
         elapsed_ms = (time.time() - started) * 1000
         try:
             result = response.json()
         except ValueError:
             result = {}
         status = result.get("status", "unknown")
-        print(f"[{camera_id} -> {camera_type} {elapsed_ms:.0f}ms | Sharpness: {sharpness:.1f}] HTTP {response.status_code} | Status: {status} | User: {result.get('user_id')} | Score: {result.get('similarity_score')}")
+        live_status = result.get("liveness_status", "UNKNOWN")
+        if track_ref is not None:
+            track_ref.last_liveness_status = str(live_status)
+        print(
+            f"[{camera_id}->{camera_type} | {track_id} | {len(sequence_samples)}f {elapsed_ms:.0f}ms | Sharp: {best_sharpness:.1f}] "
+            f"HTTP {response.status_code} | Liveness: {live_status} ({result.get('real_score', '-')}) | Status: {status} | User: {result.get('user_id')} | Score: {result.get('similarity_score')}"
+        )
         if not response.ok:
             return False
-        # A 200 response may represent a suppression/rejection, not a persisted attendance event.
-        non_success = {"uncertain_evaluating", "already_logged_in_suppressed", "no_active_login_found", "cooldown_throttled", "illegal_gate_operation", "unknown_suppressed", "rejected", "error"}
+        non_success = {
+            "spoof_detected",
+            "liveness_uncertain",
+            "liveness_model_error",
+            "alignment_failed",
+            "uncertain_evaluating",
+            "already_logged_in_suppressed",
+            "no_active_login_found",
+            "cooldown_throttled",
+            "illegal_gate_operation",
+            "unknown_suppressed",
+            "rejected",
+            "error",
+        }
         return status not in non_success
     except requests.RequestException as exc:
-        print(f"[{camera_id}] Backend request failed: {exc}")
+        print(f"[{camera_id} | {track_id}] Backend request failed: {exc}")
         return False
+
+
+def _submit_sequence_bounded(
+    sequence_samples: List[Tuple[bytes, bytes, float, float]],
+    camera_id: str,
+    camera_type: str,
+    track_id: str,
+    is_clear: bool,
+    track_ref: TrackedFaceBuffer,
+):
+    if not _SUBMISSION_SEM.acquire(blocking=False):
+        print(f"[{camera_id} | {track_id}] Submission queue full; dropping frame sequence safely.")
+        return
+
+    def _worker():
+        try:
+            send_sequence_to_backend(
+                sequence_samples=sequence_samples,
+                camera_id=camera_id,
+                camera_type=camera_type,
+                track_id=track_id,
+                is_clear=is_clear,
+                context_cropped=True,
+                track_ref=track_ref,
+            )
+        finally:
+            _SUBMISSION_SEM.release()
+
+    _SUBMISSION_EXECUTOR.submit(_worker)
 
 
 def build_status_placeholder(
@@ -570,7 +840,11 @@ _PREVIEW_PUSH_LOCK = threading.Lock()
 
 
 def _push_live_preview_worker(
-    frame_bgr: np.ndarray, camera_id: str, camera_type: str, mode_info: str
+    frame_bgr: np.ndarray,
+    camera_id: str,
+    camera_type: str,
+    mode_info: str,
+    track_states_json: str,
 ):
     try:
         resized = cv2.resize(frame_bgr, (480, 270))
@@ -584,6 +858,7 @@ def _push_live_preview_worker(
             "camera_id": camera_id.upper(),
             "camera_type": camera_type.upper(),
             "mode_info": mode_info,
+            "track_states": track_states_json,
         }
         requests.post(STREAM_FRAME_URL, files=files, data=data, timeout=1.0)
     except requests.RequestException:
@@ -594,7 +869,11 @@ def _push_live_preview_worker(
 
 
 def maybe_push_live_preview(
-    frame_bgr: np.ndarray, camera_id: str, camera_type: str, mode_info: str
+    frame_bgr: np.ndarray,
+    camera_id: str,
+    camera_type: str,
+    mode_info: str,
+    track_states: Optional[List[Dict[str, object]]] = None,
 ):
     if not STREAM_FRAME_URL or frame_bgr is None or frame_bgr.size == 0:
         return
@@ -606,9 +885,10 @@ def maybe_push_live_preview(
             return
         _LAST_PREVIEW_PUSH_AT[camera_id] = now_ts
         _PREVIEW_PUSH_IN_FLIGHT[camera_id] = True
+    track_states_json = json.dumps(track_states or [])
     threading.Thread(
         target=_push_live_preview_worker,
-        args=(frame_bgr.copy(), camera_id, camera_type, mode_info),
+        args=(frame_bgr.copy(), camera_id, camera_type, mode_info, track_states_json),
         daemon=True,
     ).start()
 
@@ -616,9 +896,12 @@ def maybe_push_live_preview(
 def process_camera(
     camera, camera_key, camera_id, camera_type, window_name, color, masked_source="", mode_info=""
 ):
+    now_ts = time.time()
+    multi_tracker = gate_multi_trackers[camera_key]
     ret, frame = camera.read()
     if not ret or frame is None:
-        gate_trackers[camera_key].mark_no_face(time.time())
+        gate_trackers[camera_key].mark_no_face(now_ts)
+        multi_tracker.prune_stale(now_ts)
         placeholder = build_status_placeholder(
             window_name, masked_source or camera_id, camera.get_status(), mode_info, color
         )
@@ -633,46 +916,70 @@ def process_camera(
         boxes = None
 
     if boxes is not None and len(boxes) > 0:
-        # Current design intentionally processes the largest/first detector result only.
-        primary_box = max(boxes, key=lambda b: max(0, b[2] - b[0]) * max(0, b[3] - b[1]))
-        tracker = gate_trackers[camera_key]
-        should_capture, reason = tracker.evaluate_movement(primary_box, time.time())
-        if should_capture:
-            crop, sharpness, is_clear = extract_face_crop_with_quality(frame, primary_box)
-            if crop is None:
-                now_log = time.time()
-                if now_log - _LAST_REJECT_LOG_AT.get(camera_id, 0.0) >= 3.0:
-                    _LAST_REJECT_LOG_AT[camera_id] = now_log
-                    print(f"[{camera_id}] Crop rejected (too small/unreadable, sharpness={sharpness:.1f}); retry remains eligible")
-            elif is_clear:
-                # Only update the cooldown after a usable crop has been accepted for dispatch.
-                tracker.mark_capture_queued(time.time(), primary_box)
-                threading.Thread(
-                    target=send_frame_to_backend,
-                    args=(crop, camera_id, camera_type, sharpness, True),
-                    daemon=True,
-                ).start()
-            elif tracker.should_dispatch_unclear(time.time(), UNCLEAR_FALLBACK_SECONDS):
-                tracker.mark_capture_queued(time.time(), primary_box)
-                print(
-                    f"[{camera_id}] Unclear crop fallback (sharpness={sharpness:.1f}); routing as UNKNOWN"
-                )
-                threading.Thread(
-                    target=send_frame_to_backend,
-                    args=(crop, camera_id, camera_type, sharpness, False),
-                    daemon=True,
-                ).start()
-            else:
-                print(f"[{camera_id}] Blurry crop (sharpness={sharpness:.1f}); waiting for clearer frame")
+        matched_tracks = multi_tracker.match_detections(list(boxes), now_ts)
+        for tr in matched_tracks:
+            should_collect, reason = tr.tracker.evaluate_movement(tr.box, now_ts)
+            if should_collect:
+                face_crop, sharpness, is_clear = extract_face_crop_with_quality(frame, tr.box)
+                ctx_crop = extract_context_face_crop(frame, tr.box) if face_crop is not None else None
+                if face_crop is None or ctx_crop is None:
+                    now_log = time.time()
+                    if now_log - _LAST_REJECT_LOG_AT.get(tr.track_id, 0.0) >= 3.0:
+                        _LAST_REJECT_LOG_AT[tr.track_id] = now_log
+                        print(f"[{camera_id} | {tr.track_id}] Crop rejected (too small/unreadable, sharpness={sharpness:.1f}); retry eligible")
+                elif is_clear:
+                    ok_f, enc_face = cv2.imencode(".jpg", face_crop, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+                    ok_c, enc_ctx = cv2.imencode(".jpg", ctx_crop, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+                    if ok_f and ok_c:
+                        tr.append_sample(enc_ctx.tobytes(), enc_face.tobytes(), sharpness, now_ts)
+                        if len(tr.frames) >= LIVENESS_SEQUENCE_FRAMES:
+                            seq_snapshot = list(tr.frames)
+                            tr.reset_sequence()
+                            tr.last_liveness_status = "PROCESSING"
+                            tr.tracker.mark_capture_queued(now_ts, tr.box)
+                            _submit_sequence_bounded(
+                                seq_snapshot,
+                                camera_id,
+                                camera_type,
+                                tr.track_id,
+                                True,
+                                tr,
+                            )
+                elif tr.tracker.should_dispatch_unclear(now_ts, UNCLEAR_FALLBACK_SECONDS):
+                    if now_ts - tr.last_uncertain_dispatched_at >= 3.0:
+                        tr.last_uncertain_dispatched_at = now_ts
+                        ok_f, enc_face = cv2.imencode(".jpg", face_crop, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+                        ok_c, enc_ctx = cv2.imencode(".jpg", ctx_crop, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+                        if ok_f and ok_c:
+                            seq_snapshot = list(tr.frames) + [(enc_ctx.tobytes(), enc_face.tobytes(), sharpness, now_ts)]
+                            tr.reset_sequence()
+                            tr.last_liveness_status = "UNCERTAIN"
+                            tr.tracker.mark_capture_queued(now_ts, tr.box)
+                            _submit_sequence_bounded(
+                                seq_snapshot,
+                                camera_id,
+                                camera_type,
+                                tr.track_id,
+                                False,
+                                tr,
+                            )
 
-        x1, y1, x2, y2 = [int(v) for v in primary_box]
-        cv2.rectangle(display_frame, (x1, y1), (x2, y2), color, 2)
-        label = f"{camera_type} ({'STATIONARY' if tracker.is_stationary else 'MOVING'}) - {reason}"
-        cv2.putText(display_frame, label, (x1, max(20, y1 - 10)), cv2.FONT_HERSHEY_DUPLEX, 0.45, color, 1)
+            x1, y1, x2, y2 = [int(v) for v in tr.box]
+            draw_color = (0, 0, 255) if tr.last_liveness_status == "SPOOF" else color
+            cv2.rectangle(display_frame, (x1, y1), (x2, y2), draw_color, 2)
+            label = f"{tr.track_id} [{tr.last_liveness_status} {len(tr.frames)}/{LIVENESS_SEQUENCE_FRAMES}] {reason}"
+            cv2.putText(display_frame, label, (x1, max(20, y1 - 10)), cv2.FONT_HERSHEY_DUPLEX, 0.42, draw_color, 1)
     else:
-        gate_trackers[camera_key].mark_no_face(time.time())
+        gate_trackers[camera_key].mark_no_face(now_ts)
+        multi_tracker.prune_stale(now_ts)
 
-    maybe_push_live_preview(display_frame, camera_id, camera_type, mode_info)
+    maybe_push_live_preview(
+        display_frame,
+        camera_id,
+        camera_type,
+        mode_info,
+        track_states=multi_tracker.snapshot_states(),
+    )
     cv2.imshow(window_name, cv2.resize(display_frame, (640, 360)))
 
 
@@ -732,6 +1039,8 @@ def run_hybrid_streams(mode: Optional[str] = None):
                     cv2.destroyAllWindows()
                     gate_trackers["LOGIN"].reset()
                     gate_trackers["LOGOUT"].reset()
+                    gate_multi_trackers["LOGIN"].reset()
+                    gate_multi_trackers["LOGOUT"].reset()
 
                     plan = resolve_camera_plan(target_mode)
                     plan["reason"] = reason
@@ -768,6 +1077,7 @@ def run_hybrid_streams(mode: Optional[str] = None):
         login.stop()
         if logout is not None:
             logout.stop()
+        _SUBMISSION_EXECUTOR.shutdown(wait=False)
         cv2.destroyAllWindows()
 
 

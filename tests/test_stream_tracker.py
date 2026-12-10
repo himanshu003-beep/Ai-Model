@@ -77,6 +77,72 @@ class TestEdgeMultiFaceTrackerAndSwitching(unittest.TestCase):
         self.assertIsNotNone(ctx)
         self.assertEqual(ctx.shape, (216, 216, 3))
 
+    def test_sequence_id_and_expiry_lifecycle(self):
+        t0 = time.time()
+        tb = stream.TrackedFaceBuffer("login_face_099", [10, 10, 110, 110], t0)
+        seq1 = tb.next_sequence_id()
+        seq2 = tb.next_sequence_id()
+        self.assertNotEqual(seq1, seq2)
+        self.assertIn("login_face_099", seq1)
+        self.assertEqual(tb.last_sequence_id, seq2)
+
+        tb.append_sample(b"ctx1", b"face1", 55.0, t0 + 0.1)
+        self.assertFalse(tb.is_sequence_expired(t0 + 0.5))
+        self.assertTrue(
+            tb.is_sequence_expired(t0 + 0.1 + stream.LIVENESS_SEQUENCE_TIMEOUT_SECONDS + 0.2)
+        )
+
+    def test_in_flight_overlap_blocks_duplicate_submission(self):
+        t0 = time.time()
+        tb = stream.TrackedFaceBuffer("login_face_007", [20, 20, 120, 120], t0)
+        tb.in_flight = True
+        samples = [(b"ctx", b"face", 60.0, t0 + i * 0.05) for i in range(5)]
+        dispatched = stream._submit_sequence_bounded(
+            sequence_samples=samples,
+            camera_id="OFFICE_RTSP_LOGIN",
+            camera_type="LOGIN",
+            track_id=tb.track_id,
+            is_clear=True,
+            track_ref=tb,
+            sequence_id="seq-overlap-test",
+        )
+        self.assertFalse(dispatched)
+
+    def test_full_submission_semaphore_blocks_gracefully(self):
+        t0 = time.time()
+        tb = stream.TrackedFaceBuffer("login_face_008", [20, 20, 120, 120], t0)
+        samples = [(b"ctx", b"face", 60.0, t0 + i * 0.05) for i in range(5)]
+        acquired = 0
+        try:
+            while stream._SUBMISSION_SEM.acquire(blocking=False):
+                acquired += 1
+            dispatched = stream._submit_sequence_bounded(
+                sequence_samples=samples,
+                camera_id="OFFICE_RTSP_LOGIN",
+                camera_type="LOGIN",
+                track_id=tb.track_id,
+                is_clear=True,
+                track_ref=tb,
+                sequence_id="seq-full-queue",
+            )
+            self.assertFalse(dispatched)
+            self.assertFalse(tb.in_flight)
+        finally:
+            for _ in range(acquired):
+                stream._SUBMISSION_SEM.release()
+
+    def test_append_sample_rejects_reused_frame_seq_and_frozen_bytes(self):
+        t0 = time.time()
+        tb = stream.TrackedFaceBuffer("logout_face_002", [20, 20, 120, 120], t0)
+        self.assertTrue(tb.append_sample(b"ctx_frame_1", b"face_1", 90.0, t0 + 0.1, frame_seq=101))
+        # Same hardware frame_seq even past sample interval must NOT be sampled twice
+        self.assertFalse(tb.append_sample(b"ctx_frame_1b", b"face_1b", 90.0, t0 + 0.3, frame_seq=101))
+        # New frame_seq with identical frozen JPEG bytes must also be ignored
+        self.assertFalse(tb.append_sample(b"ctx_frame_1", b"face_1", 90.0, t0 + 0.5, frame_seq=102))
+        # New frame_seq + distinct fresh bytes succeeds
+        self.assertTrue(tb.append_sample(b"ctx_frame_2", b"face_2", 95.0, t0 + 0.7, frame_seq=103))
+        self.assertEqual(len(tb.frames), 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -10,11 +10,13 @@ Supports automatic network-based camera switching (--mode or CAMERA_MODE in .env
 Camera sources and credentials must be configured in .env, never hard-coded.
 """
 import argparse
+import hashlib
 import json
 import os
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 import warnings
@@ -51,7 +53,7 @@ STREAM_FRAME_URL = os.getenv(
 STREAM_PREVIEW_INTERVAL_SECONDS = max(
     0.5, float(os.getenv("STREAM_PREVIEW_INTERVAL_SECONDS", "1.2"))
 )
-MIN_SHARPNESS = float(os.getenv("MIN_SHARPNESS_LAPLACIAN", "80.0"))
+MIN_SHARPNESS = float(os.getenv("MIN_SHARPNESS_LAPLACIAN", "42.0"))
 MOVEMENT_THRESHOLD_PX = int(os.getenv("STATIONARY_MOVEMENT_PIXELS", "25"))
 MOTION_DEBOUNCE_SECONDS = float(os.getenv("MOTION_DEBOUNCE_SECONDS", "1.2"))
 FACE_LOST_RESET_SECONDS = float(os.getenv("FACE_LOST_RESET_SECONDS", "1.5"))
@@ -60,6 +62,9 @@ REQUEST_TIMEOUT_SECONDS = float(os.getenv("BACKEND_REQUEST_TIMEOUT_SECONDS", "3.
 LIVENESS_SEQUENCE_FRAMES = max(2, min(10, int(os.getenv("LIVENESS_SEQUENCE_FRAMES", "5"))))
 LIVENESS_SAMPLE_INTERVAL_SECONDS = max(
     0.04, float(os.getenv("LIVENESS_SAMPLE_INTERVAL_SECONDS", "0.08"))
+)
+LIVENESS_SEQUENCE_TIMEOUT_SECONDS = max(
+    1.5, float(os.getenv("LIVENESS_SEQUENCE_TIMEOUT_SECONDS", "4.0"))
 )
 LIVENESS_CROP_SCALE = max(1.5, float(os.getenv("LIVENESS_CROP_SCALE", "2.7")))
 MAX_PENDING_BACKEND_REQUESTS = max(
@@ -402,21 +407,51 @@ class TrackedFaceBuffer:
         self.last_seen_at: float = now_ts
         self.last_liveness_status: str = "PROCESSING"
         self.last_uncertain_dispatched_at: float = 0.0
+        self.in_flight: bool = False
+        self.seq_counter: int = 0
+        self.last_sequence_id: str = ""
+        self.last_frame_seq: Optional[int] = None
+        self.last_context_digest: Optional[bytes] = None
+
+    def next_sequence_id(self) -> str:
+        self.seq_counter += 1
+        self.last_sequence_id = f"{self.track_id}_seq_{self.seq_counter:04d}"
+        return self.last_sequence_id
+
+    def is_sequence_expired(self, now_ts: float) -> bool:
+        return bool(
+            self.sequence_started_at is not None
+            and (now_ts - self.sequence_started_at) > LIVENESS_SEQUENCE_TIMEOUT_SECONDS
+        )
 
     def reset_sequence(self):
         self.frames.clear()
         self.sequence_started_at = None
         self.last_sample_at = 0.0
+        self.last_frame_seq = None
+        self.last_context_digest = None
 
     def append_sample(
-        self, context_jpg: bytes, face_jpg: bytes, sharpness: float, now_ts: float
+        self,
+        context_jpg: bytes,
+        face_jpg: bytes,
+        sharpness: float,
+        now_ts: float,
+        frame_seq: Optional[int] = None,
     ) -> bool:
+        if frame_seq is not None and frame_seq == self.last_frame_seq:
+            return False
         if now_ts - self.last_sample_at < LIVENESS_SAMPLE_INTERVAL_SECONDS:
+            return False
+        digest = hashlib.sha256(context_jpg).digest()
+        if digest == self.last_context_digest:
             return False
         if not self.frames:
             self.sequence_started_at = now_ts
         self.frames.append((context_jpg, face_jpg, sharpness, now_ts))
         self.last_sample_at = now_ts
+        self.last_frame_seq = frame_seq
+        self.last_context_digest = digest
         return True
 
 
@@ -548,6 +583,7 @@ class ThreadedCamera:
         self.cap = None
         self.frame = None
         self.ret = False
+        self.frame_seq = 0
         self.stopped = False
         self.status_text = "Connecting..."
         self.lock = threading.Lock()
@@ -560,11 +596,23 @@ class ThreadedCamera:
 
     def _open_capture(self):
         source = int(self.src) if (not self.is_rtsp and str(self.src).isdigit()) else self.src
-        cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG) if self.is_rtsp else cv2.VideoCapture(source)
-        if not self.is_rtsp:
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        if self.is_rtsp:
+            cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG)
+        else:
+            if sys.platform.startswith("linux"):
+                cap = cv2.VideoCapture(source, cv2.CAP_V4L2)
+                if not cap.isOpened():
+                    cap.release()
+                    cap = cv2.VideoCapture(source)
+            else:
+                cap = cv2.VideoCapture(source)
+            if cap.isOpened():
+                # Request MJPG before HD resolution so local USB/built-in cameras avoid slow/artifacted YUYV fallback.
+                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        self._opened_at = time.monotonic()
         self.cap = cap
 
     def update(self):
@@ -602,8 +650,17 @@ class ThreadedCamera:
                         time.sleep(0.1)
                     continue
 
+                if (
+                    not self.is_rtsp
+                    and (time.monotonic() - getattr(self, "_opened_at", 0.0)) < 1.5
+                    and float(np.mean(frame)) < 10.0
+                ):
+                    # Discard blank/under-exposed frames while USB MJPG sensor exposure settles after open.
+                    continue
+
                 with self.lock:
                     self.ret, self.frame = True, frame
+                    self.frame_seq += 1
                     self.status_text = "Live"
         finally:
             self._release_capture()
@@ -622,6 +679,13 @@ class ThreadedCamera:
             if not self.ret or self.frame is None:
                 return False, None
             return True, self.frame.copy()
+
+    def read_with_seq(self) -> Tuple[bool, Optional[np.ndarray], int]:
+        """Return (ret, frame_copy, hardware_frame_seq) so callers never sample the same captured frame twice."""
+        with self.lock:
+            if not self.ret or self.frame is None:
+                return False, None, self.frame_seq
+            return True, self.frame.copy(), self.frame_seq
 
     def get_status(self) -> str:
         with self.lock:
@@ -726,6 +790,7 @@ def send_sequence_to_backend(
     is_clear: bool = True,
     context_cropped: bool = True,
     track_ref: Optional[TrackedFaceBuffer] = None,
+    sequence_id: str = "",
 ):
     """Send tracked multi-frame context sequence + sharpest primary crop under bounded concurrency."""
     if not sequence_samples:
@@ -734,6 +799,7 @@ def send_sequence_to_backend(
     primary_face_jpg = best_sample[1]
     best_sharpness = best_sample[2]
     seq_started = sequence_samples[0][3]
+    seq_timestamps = [round(float(item[3]), 4) for item in sequence_samples]
 
     multipart_files = [("file", ("face.jpg", primary_face_jpg, "image/jpeg"))]
     for idx, (ctx_jpg, _face_jpg, _sharp, _ts) in enumerate(sequence_samples):
@@ -743,9 +809,11 @@ def send_sequence_to_backend(
         "camera_id": camera_id.upper(),
         "camera_type": camera_type.upper(),
         "track_id": track_id,
+        "sequence_id": sequence_id,
         "is_clear": "true" if is_clear else "false",
         "context_cropped": "true" if context_cropped else "false",
         "sequence_started_at": f"{seq_started:.3f}",
+        "frame_timestamps": json.dumps(seq_timestamps),
     }
     started = time.time()
     try:
@@ -764,9 +832,10 @@ def send_sequence_to_backend(
         live_status = result.get("liveness_status", "UNKNOWN")
         if track_ref is not None:
             track_ref.last_liveness_status = str(live_status)
+        reason_suffix = f" | Reason: {result.get('reason')}" if live_status != "LIVE" and result.get("reason") else ""
         print(
-            f"[{camera_id}->{camera_type} | {track_id} | {len(sequence_samples)}f {elapsed_ms:.0f}ms | Sharp: {best_sharpness:.1f}] "
-            f"HTTP {response.status_code} | Liveness: {live_status} ({result.get('real_score', '-')}) | Status: {status} | User: {result.get('user_id')} | Score: {result.get('similarity_score')}"
+            f"[{camera_id}->{camera_type} | {track_id} | {sequence_id or '-'} | {len(sequence_samples)}f {elapsed_ms:.0f}ms | Sharp: {best_sharpness:.1f}] "
+            f"HTTP {response.status_code} | Liveness: {live_status} ({result.get('real_score', '-')}) | Status: {status} | User: {result.get('user_id')} | Score: {result.get('similarity_score')}{reason_suffix}"
         )
         if not response.ok:
             return False
@@ -797,10 +866,15 @@ def _submit_sequence_bounded(
     track_id: str,
     is_clear: bool,
     track_ref: TrackedFaceBuffer,
-):
+    sequence_id: str = "",
+) -> bool:
+    if track_ref.in_flight:
+        return False
     if not _SUBMISSION_SEM.acquire(blocking=False):
-        print(f"[{camera_id} | {track_id}] Submission queue full; dropping frame sequence safely.")
-        return
+        print(f"[{camera_id} | {track_id}] Submission queue full; retaining buffer.")
+        return False
+
+    track_ref.in_flight = True
 
     def _worker():
         try:
@@ -812,11 +886,14 @@ def _submit_sequence_bounded(
                 is_clear=is_clear,
                 context_cropped=True,
                 track_ref=track_ref,
+                sequence_id=sequence_id,
             )
         finally:
+            track_ref.in_flight = False
             _SUBMISSION_SEM.release()
 
     _SUBMISSION_EXECUTOR.submit(_worker)
+    return True
 
 
 def build_status_placeholder(
@@ -898,7 +975,7 @@ def process_camera(
 ):
     now_ts = time.time()
     multi_tracker = gate_multi_trackers[camera_key]
-    ret, frame = camera.read()
+    ret, frame, frame_seq = camera.read_with_seq()
     if not ret or frame is None:
         gate_trackers[camera_key].mark_no_face(now_ts)
         multi_tracker.prune_stale(now_ts)
@@ -918,6 +995,20 @@ def process_camera(
     if boxes is not None and len(boxes) > 0:
         matched_tracks = multi_tracker.match_detections(list(boxes), now_ts)
         for tr in matched_tracks:
+            if tr.is_sequence_expired(now_ts):
+                now_log = time.time()
+                if now_log - _LAST_REJECT_LOG_AT.get(f"{tr.track_id}_exp", 0.0) >= 3.0:
+                    _LAST_REJECT_LOG_AT[f"{tr.track_id}_exp"] = now_log
+                    print(f"[{camera_id} | {tr.track_id}] Partial liveness buffer expired locally ({len(tr.frames)}/{LIVENESS_SEQUENCE_FRAMES}); resetting cleanly")
+                tr.reset_sequence()
+
+            if tr.in_flight:
+                x1, y1, x2, y2 = [int(v) for v in tr.box]
+                cv2.rectangle(display_frame, (x1, y1), (x2, y2), color, 2)
+                label = f"{tr.track_id} [{tr.last_liveness_status} IN_FLIGHT]"
+                cv2.putText(display_frame, label, (x1, max(20, y1 - 10)), cv2.FONT_HERSHEY_DUPLEX, 0.42, color, 1)
+                continue
+
             should_collect, reason = tr.tracker.evaluate_movement(tr.box, now_ts)
             if should_collect:
                 face_crop, sharpness, is_clear = extract_face_crop_with_quality(frame, tr.box)
@@ -931,38 +1022,34 @@ def process_camera(
                     ok_f, enc_face = cv2.imencode(".jpg", face_crop, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
                     ok_c, enc_ctx = cv2.imencode(".jpg", ctx_crop, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
                     if ok_f and ok_c:
-                        tr.append_sample(enc_ctx.tobytes(), enc_face.tobytes(), sharpness, now_ts)
+                        tr.append_sample(
+                            enc_ctx.tobytes(),
+                            enc_face.tobytes(),
+                            sharpness,
+                            now_ts,
+                            frame_seq=frame_seq,
+                        )
                         if len(tr.frames) >= LIVENESS_SEQUENCE_FRAMES:
                             seq_snapshot = list(tr.frames)
-                            tr.reset_sequence()
-                            tr.last_liveness_status = "PROCESSING"
-                            tr.tracker.mark_capture_queued(now_ts, tr.box)
-                            _submit_sequence_bounded(
+                            seq_id = tr.next_sequence_id()
+                            if _submit_sequence_bounded(
                                 seq_snapshot,
                                 camera_id,
                                 camera_type,
                                 tr.track_id,
                                 True,
                                 tr,
-                            )
-                elif tr.tracker.should_dispatch_unclear(now_ts, UNCLEAR_FALLBACK_SECONDS):
-                    if now_ts - tr.last_uncertain_dispatched_at >= 3.0:
-                        tr.last_uncertain_dispatched_at = now_ts
-                        ok_f, enc_face = cv2.imencode(".jpg", face_crop, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
-                        ok_c, enc_ctx = cv2.imencode(".jpg", ctx_crop, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
-                        if ok_f and ok_c:
-                            seq_snapshot = list(tr.frames) + [(enc_ctx.tobytes(), enc_face.tobytes(), sharpness, now_ts)]
-                            tr.reset_sequence()
-                            tr.last_liveness_status = "UNCERTAIN"
-                            tr.tracker.mark_capture_queued(now_ts, tr.box)
-                            _submit_sequence_bounded(
-                                seq_snapshot,
-                                camera_id,
-                                camera_type,
-                                tr.track_id,
-                                False,
-                                tr,
-                            )
+                                sequence_id=seq_id,
+                            ):
+                                tr.reset_sequence()
+                                tr.last_liveness_status = "PROCESSING"
+                                tr.tracker.mark_capture_queued(now_ts, tr.box)
+                else:
+                    # Wait for sharp frames instead of prematurely wiping partial buffer and triggering 1.5s UNCERTAIN spam.
+                    now_log = time.time()
+                    if now_log - _LAST_REJECT_LOG_AT.get(f"{tr.track_id}_blur", 0.0) >= 3.0:
+                        _LAST_REJECT_LOG_AT[f"{tr.track_id}_blur"] = now_log
+                        print(f"[{camera_id} | {tr.track_id}] Soft/blurry frame skipped (sharpness={sharpness:.1f} < {MIN_SHARPNESS:.1f}); keeping {len(tr.frames)}/{LIVENESS_SEQUENCE_FRAMES} collected frames")
 
             x1, y1, x2, y2 = [int(v) for v in tr.box]
             draw_color = (0, 0, 255) if tr.last_liveness_status == "SPOOF" else color

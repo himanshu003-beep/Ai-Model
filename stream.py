@@ -59,6 +59,12 @@ MOTION_DEBOUNCE_SECONDS = float(os.getenv("MOTION_DEBOUNCE_SECONDS", "1.2"))
 FACE_LOST_RESET_SECONDS = float(os.getenv("FACE_LOST_RESET_SECONDS", "1.5"))
 UNCLEAR_FALLBACK_SECONDS = max(0.5, float(os.getenv("UNCLEAR_FALLBACK_SECONDS", "1.5")))
 REQUEST_TIMEOUT_SECONDS = float(os.getenv("BACKEND_REQUEST_TIMEOUT_SECONDS", "3.5"))
+LIVENESS_RETRY_COOLDOWN_SECONDS = max(
+    0.5, float(os.getenv("LIVENESS_RETRY_COOLDOWN_SECONDS", "2.0"))
+)
+SPOOF_RETRY_COOLDOWN_SECONDS = max(
+    1.0, float(os.getenv("SPOOF_RETRY_COOLDOWN_SECONDS", "5.0"))
+)
 LIVENESS_SEQUENCE_FRAMES = max(2, min(10, int(os.getenv("LIVENESS_SEQUENCE_FRAMES", "5"))))
 LIVENESS_SAMPLE_INTERVAL_SECONDS = max(
     0.04, float(os.getenv("LIVENESS_SAMPLE_INTERVAL_SECONDS", "0.08"))
@@ -211,13 +217,88 @@ def detect_network_camera_mode(
     return "laptop", "offline_or_office_rtsp_unreachable"
 
 
-def resolve_camera_plan(mode: str) -> Dict[str, Optional[Dict[str, str]]]:
-    """Resolve Gate 1 (LOGIN) and Gate 2 (LOGOUT) camera configs for auto, office, or laptop mode."""
-    requested = (mode or DEFAULT_CAMERA_MODE).strip().lower()
+def resolve_local_device_source(src: str):
+    """Resolve digit index, /dev/videoN, or /dev/v4l/by-id/* symlink into OpenCV V4L2 target."""
+    raw = str(src).strip()
+    if not raw or is_rtsp_source(raw):
+        return raw
+    if raw.isdigit():
+        return int(raw)
+    resolved = os.path.realpath(raw) if raw.startswith("/dev/") else raw
+    base = os.path.basename(resolved)
+    if base.startswith("video") and base[5:].isdigit():
+        return int(base[5:])
+    return resolved
+
+
+def discover_local_camera_pair() -> Tuple[str, Optional[str]]:
+    """Locate stable HP Built-in (login) and Logitech/USB webcam (logout) /dev/v4l/by-id paths."""
+    by_id_dir = Path("/dev/v4l/by-id")
+    hp_src: Optional[str] = None
+    usb_logout_src: Optional[str] = None
+    fallback_cams: List[str] = []
+
+    if by_id_dir.is_dir():
+        for entry in sorted(by_id_dir.iterdir()):
+            if not entry.name.endswith("-video-index0"):
+                continue
+            full_path = str(entry)
+            lower_name = entry.name.lower()
+            if "hp_truevision" in lower_name or "integrated" in lower_name or "hp_" in lower_name:
+                if hp_src is None:
+                    hp_src = full_path
+            elif "logitech" in lower_name or "c270" in lower_name or "046d_" in lower_name:
+                if usb_logout_src is None:
+                    usb_logout_src = full_path
+            else:
+                fallback_cams.append(full_path)
+
+    if hp_src is None and fallback_cams:
+        hp_src = fallback_cams.pop(0)
+    if usb_logout_src is None and fallback_cams:
+        usb_logout_src = fallback_cams.pop(0)
+
+    login_src = hp_src or CAM_SYSTEM_LOGIN_SRC or "0"
+    logout_src = usb_logout_src or (CAM_LAPTOP_LOGOUT_SRC or None)
+    return login_src, logout_src
+
+
+def resolve_camera_plan(
+    mode: str, profile: str = "default"
+) -> Dict[str, Optional[Dict[str, str]]]:
+    """Resolve Gate 1 (LOGIN) and Gate 2 (LOGOUT) camera configs for auto/office/laptop or explicit profiles."""
+    clean_profile = (profile or "default").strip().lower()
+    if clean_profile == "local_dual":
+        login_src, logout_src = discover_local_camera_pair()
+        logout_cfg = (
+            {
+                "source": logout_src,
+                "camera_id": "LAPTOP_LOGOUT_CAM",
+                "camera_type": "LOGOUT",
+                "window_name": "Gate 2 - USB LOGOUT",
+            }
+            if logout_src
+            else None
+        )
+        return {
+            "requested_mode": "laptop",
+            "mode": "laptop",
+            "profile": "local_dual",
+            "reason": "profile:local_dual",
+            "login": {
+                "source": login_src,
+                "camera_id": "SYSTEM_CAM",
+                "camera_type": "LOGIN",
+                "window_name": "Gate 1 - HP LAPTOP LOGIN",
+            },
+            "logout": logout_cfg,
+        }
+
+    requested = "office" if clean_profile == "office" else (mode or DEFAULT_CAMERA_MODE).strip().lower()
     if requested not in {"auto", "office", "laptop"}:
         raise ValueError(f"Unsupported camera mode '{mode}'. Use 'auto', 'office', or 'laptop'.")
 
-    reason = f"manual:{requested}"
+    reason = f"profile:{clean_profile}" if clean_profile == "office" else f"manual:{requested}"
     resolved_mode = requested
     if requested == "auto":
         resolved_mode, reason = detect_network_camera_mode()
@@ -230,6 +311,7 @@ def resolve_camera_plan(mode: str) -> Dict[str, Optional[Dict[str, str]]]:
         return {
             "requested_mode": requested,
             "mode": "office",
+            "profile": "office",
             "reason": reason,
             "login": {
                 "source": CAM_OFFICE_LOGIN_SRC,
@@ -252,14 +334,15 @@ def resolve_camera_plan(mode: str) -> Dict[str, Optional[Dict[str, str]]]:
     if CAM_LAPTOP_LOGOUT_SRC:
         logout_cfg = {
             "source": CAM_LAPTOP_LOGOUT_SRC,
-            "camera_id": "OFFICE_RTSP",
+            "camera_id": "LAPTOP_LOGOUT_CAM",
             "camera_type": "LOGOUT",
-            "window_name": "Gate 2 - LOGOUT",
+            "window_name": "Gate 2 - USB LOGOUT",
         }
 
     return {
         "requested_mode": requested,
         "mode": "laptop",
+        "profile": "laptop",
         "reason": reason,
         "login": {
             "source": CAM_SYSTEM_LOGIN_SRC,
@@ -305,11 +388,12 @@ class NetworkModeMonitor:
 
 
 class FaceTrackerState:
-    """Movement tracker whose cooldown is updated only after a usable crop is queued."""
+    """Movement tracker that supports retry backoff after UNCERTAIN/errors and suppresses stationary duplicates only after handled outcomes."""
     def __init__(self):
         self.last_centroid = None
         self.last_box_size = None
         self.last_successful_capture_time = 0.0
+        self.retry_after_at = 0.0
         self.is_stationary = False
         self.absence_started_at = None
         self.unclear_started_at = None
@@ -320,6 +404,7 @@ class FaceTrackerState:
             self.last_centroid = None
             self.last_box_size = None
             self.last_successful_capture_time = 0.0
+            self.retry_after_at = 0.0
             self.is_stationary = False
             self.absence_started_at = None
             self.unclear_started_at = None
@@ -344,6 +429,12 @@ class FaceTrackerState:
         size = (x2 - x1, y2 - y1)
         with self.lock:
             self.absence_started_at = None
+            if self.retry_after_at > 0.0:
+                if current_time < self.retry_after_at:
+                    self.is_stationary = False
+                    return False, "retry_backoff"
+                self.retry_after_at = 0.0
+
             if self.last_centroid is None:
                 self.last_centroid, self.last_box_size = (cx, cy), size
                 self.is_stationary = False
@@ -378,6 +469,7 @@ class FaceTrackerState:
                 self.last_centroid = None
                 self.last_box_size = None
                 self.last_successful_capture_time = 0.0
+                self.retry_after_at = 0.0
                 self.is_stationary = False
                 self.absence_started_at = current_time
                 self.unclear_started_at = None
@@ -385,6 +477,19 @@ class FaceTrackerState:
     def mark_capture_queued(self, current_time, box=None):
         with self.lock:
             self.last_successful_capture_time = current_time
+            self.retry_after_at = 0.0
+            self.unclear_started_at = None
+            if box is not None:
+                x1, y1, x2, y2 = [float(v) for v in box]
+                self.last_centroid = ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
+                self.last_box_size = (x2 - x1, y2 - y1)
+
+    def mark_retry_backoff(self, current_time, cooldown_seconds: float, box=None):
+        """Allow stationary face to re-collect fresh liveness frames after a transient failure."""
+        with self.lock:
+            self.last_successful_capture_time = 0.0
+            self.retry_after_at = current_time + max(0.5, float(cooldown_seconds))
+            self.is_stationary = False
             self.unclear_started_at = None
             if box is not None:
                 x1, y1, x2, y2 = [float(v) for v in box]
@@ -595,7 +700,7 @@ class ThreadedCamera:
             self.status_text = text
 
     def _open_capture(self):
-        source = int(self.src) if (not self.is_rtsp and str(self.src).isdigit()) else self.src
+        source = self.src if self.is_rtsp else resolve_local_device_source(self.src)
         if self.is_rtsp:
             cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG)
         else:
@@ -837,6 +942,25 @@ def send_sequence_to_backend(
             f"[{camera_id}->{camera_type} | {track_id} | {sequence_id or '-'} | {len(sequence_samples)}f {elapsed_ms:.0f}ms | Sharp: {best_sharpness:.1f}] "
             f"HTTP {response.status_code} | Liveness: {live_status} ({result.get('real_score', '-')}) | Status: {status} | User: {result.get('user_id')} | Score: {result.get('similarity_score')}{reason_suffix}"
         )
+        if track_ref is not None:
+            now_done = time.time()
+            retryable_statuses = {
+                "liveness_uncertain",
+                "alignment_failed",
+                "liveness_model_error",
+                "error",
+                "unknown",
+            }
+            if not response.ok or status in retryable_statuses:
+                track_ref.tracker.mark_retry_backoff(
+                    now_done, LIVENESS_RETRY_COOLDOWN_SECONDS, track_ref.box
+                )
+            elif status == "spoof_detected":
+                track_ref.tracker.mark_retry_backoff(
+                    now_done, SPOOF_RETRY_COOLDOWN_SECONDS, track_ref.box
+                )
+            else:
+                track_ref.tracker.mark_capture_queued(now_done, track_ref.box)
         if not response.ok:
             return False
         non_success = {
@@ -856,6 +980,11 @@ def send_sequence_to_backend(
         return status not in non_success
     except requests.RequestException as exc:
         print(f"[{camera_id} | {track_id}] Backend request failed: {exc}")
+        if track_ref is not None:
+            track_ref.last_liveness_status = "PROCESSING"
+            track_ref.tracker.mark_retry_backoff(
+                time.time(), LIVENESS_RETRY_COOLDOWN_SECONDS, track_ref.box
+            )
         return False
 
 
@@ -987,7 +1116,22 @@ def process_camera(
 
     display_frame = frame.copy()
     try:
-        boxes, _ = mtcnn.detect(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        rgb_full = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        fh, fw = rgb_full.shape[:2]
+        det_scale = min(1.0, 640.0 / float(max(fw, fh)))
+        if det_scale < 0.99:
+            det_img = cv2.resize(
+                rgb_full,
+                (max(1, int(round(fw * det_scale))), max(1, int(round(fh * det_scale)))),
+                interpolation=cv2.INTER_LINEAR,
+            )
+        else:
+            det_img = rgb_full
+        raw_boxes, _ = mtcnn.detect(det_img)
+        if raw_boxes is not None and len(raw_boxes) > 0 and det_scale < 0.99:
+            boxes = raw_boxes / det_scale
+        else:
+            boxes = raw_boxes
     except Exception as exc:
         print(f"[{camera_id}] Face detection failed: {exc}")
         boxes = None
@@ -1043,7 +1187,6 @@ def process_camera(
                             ):
                                 tr.reset_sequence()
                                 tr.last_liveness_status = "PROCESSING"
-                                tr.tracker.mark_capture_queued(now_ts, tr.box)
                 else:
                     # Wait for sharp frames instead of prematurely wiping partial buffer and triggering 1.5s UNCERTAIN spam.
                     now_log = time.time()
@@ -1078,6 +1221,12 @@ def parse_args():
         default=DEFAULT_CAMERA_MODE,
         help="auto = Wi-Fi/LAN auto switch; office = dual RTSP; laptop = system webcam",
     )
+    parser.add_argument(
+        "--profile",
+        choices=["default", "local_dual", "office"],
+        default="default",
+        help="default = follow --mode/Wi-Fi; local_dual = HP + C270 isolated local profile; office = force Office RTSP",
+    )
     return parser.parse_args()
 
 
@@ -1102,15 +1251,16 @@ def _open_cameras_for_plan(plan: Dict[str, Optional[Dict[str, str]]]):
     return login, logout, login_cfg, logout_cfg, login_masked, logout_masked
 
 
-def run_hybrid_streams(mode: Optional[str] = None):
+def run_hybrid_streams(mode: Optional[str] = None, profile: str = "default"):
     global running
+    clean_profile = (profile or "default").strip().lower()
     requested_mode = (mode or DEFAULT_CAMERA_MODE).strip().lower()
-    plan = resolve_camera_plan(requested_mode)
+    plan = resolve_camera_plan(requested_mode, profile=clean_profile)
     login, logout, login_cfg, logout_cfg, login_masked, logout_masked = _open_cameras_for_plan(plan)
 
     monitor = (
         NetworkModeMonitor(plan["mode"], plan["reason"])
-        if requested_mode == "auto"
+        if clean_profile == "default" and requested_mode == "auto"
         else None
     )
 
@@ -1170,4 +1320,4 @@ def run_hybrid_streams(mode: Optional[str] = None):
 
 if __name__ == "__main__":
     cli_args = parse_args()
-    run_hybrid_streams(cli_args.mode)
+    run_hybrid_streams(cli_args.mode, profile=cli_args.profile)

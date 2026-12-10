@@ -8,7 +8,9 @@ Standalone **PyTorch MTCNN + OpenCV** camera gateway (local folder: `AI Model`, 
   - Connected to `PHONE_WIFI_SSIDS` or away from office network → uses **Laptop Mode** (built-in webcam for LOGIN), and hot-swaps live if Wi-Fi changes.
 - Non-blocking `ThreadedCamera` RTSP reader with fast TCP reachability pre-check and segfault-safe shutdown (`q` / `Ctrl+C`)
 - Real-time live preview frame relay (`POST /api/stream/frame`) for the web dashboard alongside backend attendance capture (`POST /api/attendance/process`)
-- Stationary capture retry guard (`awaiting_first_capture`) and `UNCLEAR_FALLBACK_SECONDS` unknown routing for persistently blurry faces
+- **Passive Video Liveness & Tracking (`MultiFaceTracker`, `TrackedFaceBuffer`):** Collects 5 distinct crisp (`>= 42.0` Laplacian) `2.7x` context frames (`MIN_SHARPNESS_LAPLACIAN=42.0`, `MJPG 1280x720`, `frame_seq` + SHA-256 frame-reuse guard, `4.0s` local stale expiry) with `640px` scaled `MTCNN` detection and bounded async submission (`MAX_PENDING_BACKEND_REQUESTS=4`).
+- **Transient Failure Retry (`LIVENESS_RETRY_COOLDOWN_SECONDS=2.0`):** Resets stationary suppression after `liveness_uncertain`, `alignment_failed`, or HTTP/network errors (`SPOOF` uses `5.0s`), locking stationary suppression only after handled attendance results.
+- **Explicit Profiles (`--profile local_dual | office`):** Isolates HP Built-in (`SYSTEM_CAM`) + Logitech C270 (`LAPTOP_LOGOUT_CAM`) via `/dev/v4l/by-id/*` without modifying `.env` RTSP URLs.
 
 ## Setup & Run
 
@@ -33,5 +35,6 @@ Standalone **PyTorch MTCNN + OpenCV** camera gateway (local folder: `AI Model`, 
    ```bash
    python stream.py --mode office
    python stream.py --mode laptop
+   python stream.py --profile local_dual
    ```
    Press `q` in the OpenCV window (or `Ctrl+C`) to stop cleanly.

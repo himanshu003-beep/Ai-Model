@@ -143,6 +143,46 @@ class TestEdgeMultiFaceTrackerAndSwitching(unittest.TestCase):
         self.assertTrue(tb.append_sample(b"ctx_frame_2", b"face_2", 95.0, t0 + 0.7, frame_seq=103))
         self.assertEqual(len(tb.frames), 2)
 
+    def test_stationary_face_retries_after_uncertain_and_suppresses_after_handled(self):
+        ft = stream.FaceTrackerState()
+        box = [100, 100, 220, 220]
+        t0 = time.time()
+
+        ok0, reason0 = ft.evaluate_movement(box, t0)
+        self.assertTrue(ok0)
+        self.assertEqual(reason0, "initial_detection")
+
+        # After UNCERTAIN / HTTP error -> short backoff, NOT permanent stationary lock
+        ft.mark_retry_backoff(t0, 2.0, box)
+        ok_wait, reason_wait = ft.evaluate_movement(box, t0 + 1.0)
+        self.assertFalse(ok_wait)
+        self.assertEqual(reason_wait, "retry_backoff")
+
+        ok_retry, reason_retry = ft.evaluate_movement(box, t0 + 2.2)
+        self.assertTrue(ok_retry)
+        self.assertEqual(reason_retry, "awaiting_first_capture")
+
+        # Once backend handled attendance -> stationary suppression activates
+        ft.mark_capture_queued(t0 + 3.0, box)
+        ok_done, reason_done = ft.evaluate_movement(box, t0 + 5.0)
+        self.assertFalse(ok_done)
+        self.assertEqual(reason_done, "stationary_suppression")
+
+    def test_laptop_logout_camera_id_and_local_dual_profile(self):
+        orig_logout = stream.CAM_LAPTOP_LOGOUT_SRC
+        try:
+            stream.CAM_LAPTOP_LOGOUT_SRC = "/dev/video0"
+            plan_laptop = stream.resolve_camera_plan("laptop")
+            self.assertIsNotNone(plan_laptop["logout"])
+            self.assertEqual(plan_laptop["logout"]["camera_id"], "LAPTOP_LOGOUT_CAM")
+        finally:
+            stream.CAM_LAPTOP_LOGOUT_SRC = orig_logout
+
+        plan_local = stream.resolve_camera_plan("auto", profile="local_dual")
+        self.assertEqual(plan_local["mode"], "laptop")
+        self.assertEqual(plan_local["profile"], "local_dual")
+        self.assertEqual(plan_local["login"]["camera_id"], "SYSTEM_CAM")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
